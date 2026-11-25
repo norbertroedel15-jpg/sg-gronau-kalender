@@ -794,3 +794,5 @@ button:disabled { opacity: .6; cursor: wait; }
 .outlook-setup summary { cursor: pointer; color: var(--pitch); font-weight: 700; }
 .outlook-setup details p,.outlook-setup details ol { margin: .8rem 0; line-height: 1.6; }
 .outlook-setup code { font-size: 1.1rem; letter-spacing: .1em; }
+
+.member-confirmation { padding: 1rem; border: 2px solid var(--line); border-radius: 8px; background: white; }

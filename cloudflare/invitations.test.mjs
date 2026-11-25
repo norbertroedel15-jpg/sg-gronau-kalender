@@ -1,3 +1,4 @@
+import { digest } from './passwords.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
@@ -27,7 +28,9 @@ test('Einladungen: Passwort selbst wählen, nur einmal, Ablauf, Neuversand, Wide
     const first=await readFile('cloudflare/migrations/0001_calendar.sql','utf8')
     await db.batch(first.split(';').filter(s=>s.trim()).map(s=>db.prepare(s)))
     await expect('setup','POST',{email:'admin@example.org',name:'Admin',password:'Admin-Testpasswort-2026',token:'invite-test-setup-minimum-32-characters'},null,201)
-    const admin=await login('admin@example.org','Admin-Testpasswort-2026')
+    const legacyToken='legacy-admin-session-for-migration'
+    await db.prepare('INSERT INTO sessions(token,user_id,auth_version,expires) SELECT ?,id,auth_version,? FROM users WHERE role=\'admin\'').bind(await digest(legacyToken),Date.now()+86400000).run()
+    const admin=`sg_session=${legacyToken}`
     const before=await db.prepare('SELECT password FROM users WHERE role=\'admin\'').first()
     for(const file of (await readdir('cloudflare/migrations')).filter(f=>f.endsWith('.sql')&&f!=='0001_calendar.sql').sort()) {
       const sql=await readFile(`cloudflare/migrations/${file}`,'utf8')

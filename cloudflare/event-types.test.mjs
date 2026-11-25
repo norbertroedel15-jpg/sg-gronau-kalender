@@ -1,3 +1,4 @@
+import { digest } from './passwords.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
@@ -17,13 +18,15 @@ test('Eigene Terminarten: Migration erhält Bestandsdaten, Rechte, Namen, Farben
     const apply=async name=>{const sql=await readFile(`cloudflare/migrations/${name}`,'utf8');await db.batch(sql.split(';').filter(s=>s.trim()).map(s=>db.prepare(s)))}
     await apply('0001_calendar.sql');await apply('0002_invitations.sql')
     await check('setup','POST',{name:'Admin',email:'admin@example.org',password:'Admin-Passwort-2026',token:'types-test-setup-at-least-32-characters'},null,201)
-    const admin=await login('admin@example.org','Admin-Passwort-2026')
+    const legacyToken='legacy-admin-session-for-migration'
+    await db.prepare('INSERT INTO sessions(token,user_id,auth_version,expires) SELECT ?,id,auth_version,? FROM users WHERE role=\'admin\'').bind(await digest(legacyToken),Date.now()+86400000).run()
+    const admin=`sg_session=${legacyToken}`
     const fixture={id:'a'.repeat(32),title:'Vorhandener Termin',date:'2026-11-12',time:'17:00',endTime:'18:30',place:'Vereinsheim',type:'training',createdBy:'Admin',version:7}
     await db.prepare('INSERT INTO events(id,title,date,time,endTime,place,type,createdBy,version) VALUES(?,?,?,?,?,?,?,?,?)').bind(...Object.values(fixture)).run()
     const accounts=(await db.prepare('SELECT * FROM users').all()).results,sessions=(await db.prepare('SELECT * FROM sessions').all()).results
     for(const name of (await readdir('cloudflare/migrations')).filter(n=>n.endsWith('.sql')&&n>'0002_invitations.sql').sort())await apply(name)
     assert.deepEqual(await db.prepare('SELECT * FROM events WHERE id=?').bind(fixture.id).first(),{...fixture,series_id:null})
-    assert.deepEqual((await db.prepare('SELECT * FROM users').all()).results,accounts)
+    assert.deepEqual((await db.prepare('SELECT * FROM users').all()).results,accounts.map(u=>({...u,deleted_at:null})))
     assert.deepEqual((await db.prepare('SELECT * FROM sessions').all()).results,sessions)
     await check('users','POST',{name:'Trainer',email:'trainer@example.org',password:'Trainer-Passwort-2026'},admin,201)
     const member=await login('trainer@example.org','Trainer-Passwort-2026')

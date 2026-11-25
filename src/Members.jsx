@@ -14,6 +14,7 @@ export default function Members({ onClose }) {
   const [link, setLink] = useState(null)
   const [copied, setCopied] = useState(false)
   const [mailStatus,setMailStatus] = useState(null)
+  const confirmation=useRef(null)
   const load = useCallback(async () => {
     try {
       const r = await api('users'); setMembers(r.users)
@@ -29,16 +30,18 @@ export default function Members({ onClose }) {
     }).catch(e => { if (active) setError(e.message) })
     return () => { active = false }
   }, [])
+  useEffect(()=>{if(selected)confirmation.current?.scrollIntoView({block:'nearest'})},[selected])
   function clearNotice() { setError(''); setMessage(''); setCopied(false) }
   async function save(e) {
     e.preventDefault(); const form = e.currentTarget, body = Object.fromEntries(new FormData(form))
     const sendMail=e.nativeEvent.submitter?.value==='email'
     setBusy(true); clearNotice();setLink(null)
     try {
-      const r = await api(invitationSupport ? 'invitations' : 'users', 'POST', body)
+      const existing=invitationSupport ? members.find(m=>m.email.toLowerCase()===body.email.trim().toLowerCase()) : null
+      const r = await api(invitationSupport ? existing ? `users/${existing.id}/invitation` : 'invitations' : 'users', 'POST', existing ? {} : body)
       form.reset()
       if (invitationSupport) {
-        setLink({...r, name:body.name}); setMessage('Einladung erstellt. Der Link bleibt hier zum Kopieren verfügbar.')
+        setLink({...r, name:existing?.name||body.name}); setMessage(existing ? 'Diese Person ist bereits angelegt. Ein neuer Zugangslink wurde für ihr bestehendes Konto erstellt; alle vorherigen Links für dieses Konto sind ungültig. Nach dem Festlegen eines Kennworts ist der Zugang wieder aktiv.' : 'Einladung erstellt. Der Link bleibt hier zum Kopieren verfügbar.')
         if(sendMail){const sent=await api('invitation-mail','POST',{url:r.url});setMessage(`Microsoft hat die Einladung an ${sent.recipient} zum Versand angenommen. Bitte bei Bedarf auch den Spamordner prüfen.`)}
       } else setMessage('Zugang angelegt. Bitte die Zugangsdaten persönlich weitergeben.')
       await load()
@@ -48,14 +51,17 @@ export default function Members({ onClose }) {
     setBusy(true); clearNotice(); setSelected(null); setLink(null)
     try {
       const r = await api(`users/${member.id}/invitation`, 'POST', {})
-      setLink({...r,name:member.name}); setMessage('Neuer Link erstellt. Der vorherige Link für diese Person ist ungültig. Das bisherige Passwort bleibt bis zum Festlegen eines neuen Passworts gültig.')
+      setLink({...r,name:member.name}); setMessage(member.disabled ? 'Neuer Zugangslink erstellt. Nach dem Öffnen und Festlegen eines eigenen Kennworts ist der Zugang wieder aktiv. Bitte diesen neuesten Link an die Person weitergeben.' : 'Neuer Zugangslink erstellt. Der vorherige Link für diese Person ist ungültig. Bitte diesen neuesten Link weitergeben; das bisherige Kennwort bleibt bis zum Festlegen eines neuen Kennworts gültig.')
       await load()
     } catch(e) { setError(e.message) } finally { setBusy(false) }
   }
   async function change(e) {
     e.preventDefault(); setBusy(true); clearNotice()
     try {
-      if (selected.action === 'revoke') {
+      if (selected.action === 'delete') {
+        await api(`users/${selected.id}`, 'DELETE', {confirm:true,email:selected.email})
+        setMessage('Teilnehmer und Kontakteintrag gelöscht. Du kannst die Person jetzt oben mit derselben E-Mail neu einladen. Gemeinsame Termine bleiben erhalten.')
+      } else if (selected.action === 'revoke') {
         await api(`users/${selected.id}/invitation`, 'DELETE', {})
         setMessage('Einladungslink widerrufen. Ein bereits aktiver Zugang bleibt bestehen.')
       } else {
@@ -94,22 +100,24 @@ export default function Members({ onClose }) {
       <button className="secondary" value="link" disabled={busy}>{busy ? 'Bitte warten …' : invitationSupport ? 'Einladungslink erstellen' : 'Zugang anlegen'}</button>
     </form>}
     <h3>Angelegte Personen</h3>
+    <p>Kein Zugriff mehr? Bei der bestehenden Person „Neuen Zugangslink erstellen“ wählen. Nach der Annahme und einem neuen Kennwort ist auch ein gesperrter Zugang wieder aktiv. Löschen ist dafür nicht erforderlich. Ein Link wird per E-Mail nur verschickt, wenn Outlook verbunden ist; sonst „Link kopieren“ verwenden.</p>
     <ul className="member-list">{members.map(m => <li key={m.id}>
       <strong>{m.name}</strong> · {m.email}{m.role === 'admin' ? ' (Verwaltung)' : ''}
-      <p>{m.activation_pending ? 'Noch nicht aktiviert' : m.disabled ? 'Gesperrt' : 'Aktiv'}{m.invitation_expires ? ` · Link gültig bis ${new Date(m.invitation_expires).toLocaleString('de-DE')}` : ''}</p>
+      <p>{m.activation_pending ? 'Wartet auf Aktivierung' : m.disabled ? 'Gesperrt – neuer Zugangslink möglich' : 'Aktiv'}{m.invitation_expires ? ` · Link gültig bis ${new Date(m.invitation_expires).toLocaleString('de-DE')}` : ''}</p>
       {manageAccounts && <div className="actions">
-        {invitationSupport ? <button className="secondary" disabled={busy} onClick={()=>issue(m)}>{m.activation_pending ? 'Neuen Einladungslink erstellen' : 'Link für eigenes neues Passwort'}</button>
+        {m.role!=='admin'&&<button type="button" className="secondary danger" disabled={busy} onClick={()=>{setSelected({...m,action:'delete'});setLink(null);clearNotice()}}>Teilnehmer löschen</button>}
+        {invitationSupport ? <button className="secondary" disabled={busy} onClick={()=>issue(m)}>Neuen Zugangslink erstellen</button>
           : <button className="secondary" disabled={busy} onClick={()=>{setSelected({...m,action:'reset-password'});clearNotice()}}>Passwort ändern</button>}
         {invitationSupport && m.invitation_expires && <button className="secondary" disabled={busy} onClick={()=>{setSelected({...m,action:'revoke'});clearNotice()}}>Link widerrufen</button>}
         {m.role !== 'admin' && (!m.disabled || m.activation_pending) && <button className="secondary danger" disabled={busy} onClick={()=>{setSelected({...m,action:'disable'});clearNotice()}}>Zugang sperren</button>}
       </div>}
     </li>)}</ul>
-    {selected && <form className="edit-form" onSubmit={change}>
-      <h3>{selected.action === 'disable' ? 'Zugang sperren' : selected.action === 'revoke' ? 'Link widerrufen' : 'Passwort ändern'}: {selected.name}</h3>
-      {selected.action === 'disable' ? <p>Der Zugang wird sofort gesperrt. Alle Sitzungen und Einladungslinks werden ungültig.</p>
+    {selected && <form ref={confirmation} className="edit-form member-confirmation" onSubmit={change}>
+      <h3>{selected.action === 'delete' ? 'Teilnehmer löschen' : selected.action === 'disable' ? 'Zugang sperren' : selected.action === 'revoke' ? 'Link widerrufen' : 'Passwort ändern'}: {selected.name}</h3>
+      {selected.action === 'delete' ? <><p><strong>{selected.name} · {selected.email}</strong></p><p>Der Zugang und der Kontakteintrag werden gelöscht. Alle Sitzungen und bisherigen Zugangslinks werden sofort ungültig. Die E-Mail-Adresse kann danach für eine neue Einladung verwendet werden.</p><p>Gemeinsame Termine bleiben erhalten. Bestehende Nachrichten bleiben beim jeweiligen Gesprächspartner unter „Entfernter Teilnehmer“ lesbar. Ein neu angelegter Zugang erhält keinen Zugriff auf diese alten Gespräche.</p><label className="check-label"><input type="checkbox" required /> Ich möchte diesen Teilnehmer endgültig aus der Zugangsverwaltung entfernen.</label></> : selected.action === 'disable' ? <p>Der Zugang wird sofort gesperrt. Alle Sitzungen und Einladungslinks werden ungültig.</p>
         : selected.action === 'revoke' ? <p>Der Einladungslink wird ungültig. Ein bestehendes Passwort bleibt gültig.</p>
           : <label>Neues Passwort (mindestens 12 Zeichen)<input type="password" name="password" required minLength={12} maxLength={128} autoComplete="new-password" /></label>}
-      <div className="actions"><button type="button" className="secondary" disabled={busy} onClick={()=>setSelected(null)}>Abbrechen</button><button className="btn-primary" disabled={busy}>Bestätigen</button></div>
+      <div className="actions"><button type="button" className="secondary" disabled={busy} onClick={()=>setSelected(null)}>Abbrechen</button><button className={selected.action==='delete'?'secondary danger':'btn-primary'} disabled={busy}>{selected.action==='delete'?'Teilnehmer endgültig löschen':'Bestätigen'}</button></div>
     </form>}
     <button type="button" className="secondary" onClick={onClose} disabled={busy}>Schließen</button>
   </div></dialog>

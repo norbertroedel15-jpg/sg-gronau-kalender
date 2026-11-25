@@ -55,7 +55,7 @@ async function findInvitation(db, token) {
   const hashed = await digest(token)
   const invitation = await db.prepare(`SELECT i.user_id,i.auth_version,i.expires,u.name,u.email
     FROM invitations i JOIN users u ON u.id=i.user_id
-    WHERE i.token_hash=? AND i.expires>? AND u.auth_version=i.auth_version`).bind(hashed,Date.now()).first()
+    WHERE i.token_hash=? AND i.expires>? AND u.deleted_at IS NULL AND u.auth_version=i.auth_version`).bind(hashed,Date.now()).first()
   if (!invitation) fail(410, invitationError)
   return {...invitation, hashed}
 }
@@ -75,7 +75,7 @@ function eventNoticeStatements(db,eventId,user,seriesId=null,count=1,until='') {
       SELECT e.id,e.id,?,e.title,t.name,t.color,e.date,e.time,e.endTime,e.place,?,?,?,?
       FROM events e JOIN event_types t ON t.id=e.type WHERE e.id=?`).bind(seriesId,count,until,user.name,Date.now(),eventId),
     db.prepare(`INSERT INTO event_notice_recipients(notice_id,user_id)
-      SELECT n.id,u.id FROM event_notices n CROSS JOIN users u WHERE n.id=? AND u.disabled=0 AND u.id<>?`).bind(eventId,user.id)
+      SELECT n.id,u.id FROM event_notices n CROSS JOIN users u WHERE n.id=? AND u.disabled=0 AND u.deleted_at IS NULL AND u.id<>?`).bind(eventId,user.id)
   ]
 }
 async function handle(request, env) {
@@ -118,7 +118,7 @@ async function handle(request, env) {
       if (!result.meta.changes) fail(409, 'Der Kalender wurde bereits eingerichtet.')
       return send(201, { ok: true })
     }
-    const found = await db.prepare('SELECT * FROM users WHERE email=?').bind(email).first()
+    const found = await db.prepare('SELECT * FROM users WHERE email=? AND deleted_at IS NULL').bind(email).first()
     const matches = await passwordMatches(typeof b.password === 'string' && b.password.length <= 128 ? b.password : '', found?.password, env.PASSWORD_PEPPER)
     if (!found || found.disabled || !matches) fail(401, 'E-Mail oder Passwort stimmt nicht.')
     const now = Date.now(), token = randomToken()
@@ -140,11 +140,12 @@ async function handle(request, env) {
     // in the UPDATE after hashing, so only one parallel acceptance can succeed.
     const results = await db.batch([
       db.prepare(`UPDATE users SET password=?,disabled=0,auth_version=auth_version+1
-        WHERE id=? AND auth_version=? AND EXISTS(
+        WHERE id=? AND auth_version=? AND deleted_at IS NULL AND EXISTS(
           SELECT 1 FROM invitations WHERE user_id=users.id AND token_hash=? AND expires>?
           AND auth_version=users.auth_version)`).bind(hashed,invite.user_id,invite.auth_version,invite.hashed,Date.now()),
       db.prepare('DELETE FROM sessions WHERE user_id=? AND auth_version!=(SELECT auth_version FROM users WHERE id=?)').bind(invite.user_id,invite.user_id),
-      db.prepare('DELETE FROM invitations WHERE token_hash=?').bind(invite.hashed)
+      db.prepare('DELETE FROM invitations WHERE token_hash=?').bind(invite.hashed),
+      db.prepare('DELETE FROM rate_limits WHERE key=?').bind(`/api/login:${await digest(invite.email.toLowerCase())}`)
     ])
     if (!results[0].meta.changes) fail(410,invitationError)
     return send(200,{ok:true,email:invite.email})
@@ -152,7 +153,7 @@ async function handle(request, env) {
   const rawToken = (request.headers.get('Cookie') || '').split(';').map(s=>s.trim()).find(s=>s.startsWith('sg_session='))?.slice(11) || ''
   const token = await digest(rawToken)
   const user = await db.prepare(`SELECT u.id,u.email,u.name,u.role FROM sessions s JOIN users u ON u.id=s.user_id
-    WHERE s.token=? AND s.expires>? AND u.disabled=0 AND u.auth_version=s.auth_version`).bind(token,Date.now()).first()
+    WHERE s.token=? AND s.expires>? AND u.disabled=0 AND u.deleted_at IS NULL AND u.auth_version=s.auth_version`).bind(token,Date.now()).first()
   if (!user) fail(401, 'Bitte anmelden.')
   if (path === '/api/me' && request.method === 'GET') return send(200,{user})
   if (path === '/api/logout' && request.method === 'POST') {
@@ -180,11 +181,11 @@ async function handle(request, env) {
   if (path === '/api/messages/summary' && request.method === 'GET') {
     const row=await db.prepare('SELECT COUNT(*) AS unread FROM messages WHERE recipient_id=? AND read_at IS NULL').bind(user.id).first()
     const pending=await db.prepare(`SELECT u.id,u.name,COUNT(*) AS count FROM messages m JOIN users u ON u.id=m.recipient_id
-      WHERE m.sender_id=? AND m.read_at IS NULL GROUP BY u.id,u.name ORDER BY u.name COLLATE NOCASE`).bind(user.id).all()
+      WHERE m.sender_id=? AND m.read_at IS NULL AND u.deleted_at IS NULL GROUP BY u.id,u.name ORDER BY u.name COLLATE NOCASE`).bind(user.id).all()
     return send(200,{...row,pending:pending.results})
   }
   if (path === '/api/messages' && request.method === 'GET') {
-    const recipients=await db.prepare('SELECT id,name FROM users WHERE disabled=0 AND id<>? ORDER BY name COLLATE NOCASE,id').bind(user.id).all()
+    const recipients=await db.prepare('SELECT id,name FROM users WHERE disabled=0 AND deleted_at IS NULL AND id<>? ORDER BY name COLLATE NOCASE,id').bind(user.id).all()
     const threads=await db.prepare(`WITH mine AS (
       SELECT *,CASE WHEN sender_id=? THEN recipient_id ELSE sender_id END AS peer_id FROM messages WHERE sender_id=? OR recipient_id=?
     ) SELECT u.id,u.name,u.disabled,m.body,m.created_at,m.id AS last_id,
@@ -213,7 +214,7 @@ async function handle(request, env) {
   if (messageThread) {
     const peerId=Number(messageThread[1])
     if (!Number.isSafeInteger(peerId) || peerId===user.id) fail(400,'Bitte eine andere Person auswählen.')
-    const peer=await db.prepare('SELECT id,name,disabled FROM users WHERE id=?').bind(peerId).first()
+    const peer=await db.prepare('SELECT id,name,(disabled OR deleted_at IS NOT NULL) AS disabled FROM users WHERE id=?').bind(peerId).first()
     if (!peer) fail(404,'Person nicht gefunden.')
     if (request.method==='GET' && !messageThread[2]) {
       const raw=url.searchParams.get('before'),before=raw===null ? Number.MAX_SAFE_INTEGER : Number(raw)
@@ -247,7 +248,7 @@ async function handle(request, env) {
   }
   if (path === '/api/contacts' && request.method === 'GET') {
     const result=await db.prepare(`SELECT c.* FROM contacts c JOIN users u ON u.id=c.user_id
-      WHERE u.disabled=0 ORDER BY c.name COLLATE NOCASE,c.user_id`).all()
+      WHERE u.disabled=0 AND u.deleted_at IS NULL ORDER BY c.name COLLATE NOCASE,c.user_id`).all()
     return send(200,{contacts:result.results})
   }
   const contactMatch=path.match(/^\/api\/contacts\/(me|\d+)$/)
@@ -284,7 +285,7 @@ async function handle(request, env) {
     if (request.method === 'GET') return send(200, { manageAccounts:true, invitationSupport:true,
       users:(await db.prepare(`SELECT ${userColumns},password='' AS activation_pending,
         (SELECT expires FROM invitations i WHERE i.user_id=users.id AND i.auth_version=users.auth_version) AS invitation_expires
-        FROM users ORDER BY name`).all()).results })
+        FROM users WHERE deleted_at IS NULL ORDER BY name`).all()).results })
     if (request.method === 'POST') {
       const b = await json(request)
       if (!validUser(b)) fail(400, 'Name, gültige E-Mail und Passwort mit 12–128 Zeichen erforderlich.')
@@ -298,7 +299,7 @@ async function handle(request, env) {
     const b = await json(request)
     if (!validIdentity(b)) fail(400,'Name und gültige E-Mail erforderlich.')
     const email = b.email.trim().toLowerCase()
-    if (await db.prepare('SELECT id FROM users WHERE email=?').bind(email).first()) fail(409,'Diese Person ist bereits angelegt. Bitte bei ihrem Eintrag einen neuen Einladungslink erstellen.')
+    if (await db.prepare('SELECT id FROM users WHERE email=?').bind(email).first()) fail(409,'Diese Person ist bereits angelegt. Bitte bei ihrem Eintrag „Neuen Zugangslink erstellen“ wählen.')
     const token = randomToken(), expires = Date.now()+7*DAY
     try {
       await db.batch([
@@ -314,7 +315,7 @@ async function handle(request, env) {
   const inviteMatch = path.match(/^\/api\/users\/(\d+)\/invitation$/)
   if (inviteMatch && ['POST','DELETE'].includes(request.method)) {
     if (user.role !== 'admin') fail(403,'Nur für die Vereinsverwaltung.')
-    const target = await db.prepare('SELECT id,role,auth_version FROM users WHERE id=?').bind(Number(inviteMatch[1])).first()
+    const target = await db.prepare('SELECT id,role,auth_version FROM users WHERE id=? AND deleted_at IS NULL').bind(Number(inviteMatch[1])).first()
     if (!target) fail(404,'Konto nicht gefunden.')
     if (request.method === 'DELETE') {
       await db.prepare('DELETE FROM invitations WHERE user_id=?').bind(target.id).run()
@@ -324,17 +325,37 @@ async function handle(request, env) {
     // Reissuing replaces the old link. Existing passwords/sessions stay valid
     // until the person actually sets a new password through the link.
     const result = await db.prepare(`INSERT INTO invitations(user_id,token_hash,auth_version,expires)
-      SELECT id,?,auth_version,? FROM users WHERE id=? AND auth_version=?
+      SELECT id,?,auth_version,? FROM users WHERE id=? AND auth_version=? AND deleted_at IS NULL
       ON CONFLICT(user_id) DO UPDATE SET token_hash=excluded.token_hash,
       auth_version=excluded.auth_version,expires=excluded.expires`).bind(await digest(token),expires,target.id,target.auth_version).run()
     if (!result.meta.changes) fail(409,'Konto wurde inzwischen geändert. Bitte erneut versuchen.')
     return send(201,invitationResult(request,token,expires))
   }
   const accountMatch = path.match(/^\/api\/users\/(\d+)$/)
+  if (accountMatch && request.method === 'DELETE') {
+    if (user.role!=='admin') fail(403,'Nur für die Vereinsverwaltung.')
+    const id=Number(accountMatch[1]),b=await json(request)
+    const target=await db.prepare('SELECT id,role,email FROM users WHERE id=? AND deleted_at IS NULL').bind(id).first()
+    if(!target)fail(404,'Teilnehmer nicht gefunden oder bereits gelöscht.')
+    if(target.role==='admin'||id===user.id)fail(400,'Administratoren und der eigene Zugang können hier nicht gelöscht werden.')
+    if(b.confirm!==true||b.email!==target.email)fail(400,'Bitte das Löschen dieses Teilnehmers bestätigen.')
+    // Keep a disabled, anonymised identity for existing private conversations.
+    // New accounts get a new id and cannot inherit any of those conversations.
+    const result=await db.batch([
+      db.prepare("UPDATE users SET email=?,name='Entfernter Teilnehmer',password='',disabled=1,auth_version=auth_version+1,deleted_at=? WHERE id=? AND deleted_at IS NULL AND email=? AND role='member'").bind(`removed-${id}-${randomToken(16)}@deleted.invalid`,Date.now(),id,target.email),
+      db.prepare('DELETE FROM sessions WHERE user_id=?').bind(id),
+      db.prepare('DELETE FROM invitations WHERE user_id=?').bind(id),
+      db.prepare('DELETE FROM contacts WHERE user_id=?').bind(id),
+      db.prepare('DELETE FROM event_notice_recipients WHERE user_id=?').bind(id),
+      db.prepare('DELETE FROM rate_limits WHERE key=?').bind(`/api/login:${await digest(target.email.toLowerCase())}`)
+    ])
+    if(!result[0].meta.changes)fail(409,'Der Teilnehmer wurde inzwischen geändert. Bitte neu laden.')
+    return send(200,{ok:true})
+  }
   if (accountMatch && request.method === 'PATCH') {
     if (user.role !== 'admin') fail(403, 'Nur für die Vereinsverwaltung.')
     const id = Number(accountMatch[1]), b = await json(request)
-    const target = await db.prepare('SELECT id,role FROM users WHERE id=?').bind(id).first()
+    const target = await db.prepare('SELECT id,role FROM users WHERE id=? AND deleted_at IS NULL').bind(id).first()
     if (!target) fail(404, 'Konto nicht gefunden.')
     // Members are created through this UI. Administrators cannot be disabled here.
     if (b.action === 'disable') {
@@ -342,7 +363,7 @@ async function handle(request, env) {
       await db.batch([db.prepare('UPDATE users SET disabled=1,auth_version=auth_version+1 WHERE id=?').bind(id),db.prepare('DELETE FROM invitations WHERE user_id=?').bind(id)])
     } else if (b.action === 'reset-password') {
       if (!validPassword(b.password)) fail(400, 'Passwort muss 12–128 Zeichen haben.')
-      await db.batch([db.prepare('UPDATE users SET password=?,disabled=0,auth_version=auth_version+1 WHERE id=?').bind(await passwordHash(b.password,env.PASSWORD_PEPPER),id),db.prepare('DELETE FROM invitations WHERE user_id=?').bind(id)])
+      await db.batch([db.prepare('UPDATE users SET password=?,disabled=0,auth_version=auth_version+1 WHERE id=? AND deleted_at IS NULL').bind(await passwordHash(b.password,env.PASSWORD_PEPPER),id),db.prepare('DELETE FROM invitations WHERE user_id=?').bind(id)])
     } else fail(400, 'Unbekannte Aktion.')
     await db.prepare('DELETE FROM sessions WHERE user_id=?').bind(id).run()
     return send(200,{ok:true})
